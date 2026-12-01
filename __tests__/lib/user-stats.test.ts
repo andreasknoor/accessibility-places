@@ -10,6 +10,7 @@ const pipeline   = {
   hincrby: vi.fn(),
   hget:    vi.fn(),
   expire:  vi.fn(),
+  zadd:    vi.fn(),
   exec:    execMock,
 }
 pipeline.zincrby.mockReturnValue(pipeline)
@@ -18,6 +19,7 @@ pipeline.hset.mockReturnValue(pipeline)
 pipeline.hincrby.mockReturnValue(pipeline)
 pipeline.hget.mockReturnValue(pipeline)
 pipeline.expire.mockReturnValue(pipeline)
+pipeline.zadd.mockReturnValue(pipeline)
 
 const redisMock = {
   pipeline: vi.fn(() => pipeline),
@@ -31,6 +33,7 @@ const redisMock = {
   hdel:     vi.fn().mockResolvedValue(1),
   ttl:      vi.fn().mockResolvedValue(1000),
   expire:   vi.fn().mockResolvedValue(1),
+  eval:     vi.fn(),
 }
 
 vi.mock("@/lib/stats", async (importOriginal) => {
@@ -55,6 +58,7 @@ beforeEach(() => {
   pipeline.hincrby.mockReturnValue(pipeline)
   pipeline.hget.mockReturnValue(pipeline)
   pipeline.expire.mockReturnValue(pipeline)
+  pipeline.zadd.mockReturnValue(pipeline)
   execMock.mockResolvedValue([])
   redisMock.exists.mockResolvedValue(1)
   redisMock.hset.mockResolvedValue(1)
@@ -73,6 +77,7 @@ describe("trackUserSearch validation", () => {
     expect(pipeline.hsetnx).toHaveBeenCalledWith(`user:${UID}`, "firstSeen", expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/))
     expect(pipeline.hset).toHaveBeenCalledWith(`user:${UID}`, expect.objectContaining({ platform: "web" }))
     expect(pipeline.expire).toHaveBeenCalledWith(`user:${UID}`, 180 * 24 * 60 * 60)
+    expect(pipeline.zadd).toHaveBeenCalledWith("users:active:web", { score: expect.any(Number), member: UID })
   })
 
   it.each([
@@ -95,6 +100,7 @@ describe("trackUserOpen", () => {
     await trackUserOpen(UID, "android")
     expect(pipeline.hsetnx).toHaveBeenCalledWith(`user:${UID}`, "firstSeen", expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/))
     expect(pipeline.hincrby).toHaveBeenCalledWith(`user:${UID}`, "opens", 1)
+    expect(pipeline.zadd).toHaveBeenCalledWith("users:active:android", { score: expect.any(Number), member: UID })
     expect(pipeline.hset).toHaveBeenCalledWith(`user:${UID}`, expect.objectContaining({ platform: "android", lastOpen: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) }))
     expect(pipeline.expire).toHaveBeenCalledWith(`user:${UID}`, 180 * 24 * 60 * 60)
     expect(pipeline.zincrby).not.toHaveBeenCalled()
@@ -188,15 +194,19 @@ describe("isStreakActive", () => {
 })
 
 describe("getTopUsers", () => {
+  const flat = (h: Record<string, string | number>) => Object.entries(h).flat()
+
   it("returns users with hash data, ordered by the zset", async () => {
     redisMock.zrange.mockResolvedValue([UID, 42])
-    redisMock.hgetall.mockResolvedValue({
+    redisMock.eval.mockResolvedValue([flat({
       firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "ios",
-      curStreak: "3", bestStreak: "7",
-    })
-
+      curStreak: 3, bestStreak: 7,
+    })])
     const users = await getTopUsers(20)
     expect(redisMock.zrange).toHaveBeenCalledWith("users:by_searches", 0, 39, { rev: true, withScores: true })
+    expect(redisMock.eval).toHaveBeenCalledTimes(1)
+    expect(redisMock.eval.mock.calls[0][1]).toEqual([`user:${UID}`])
+    expect(redisMock.hgetall).not.toHaveBeenCalled()
     expect(users).toEqual([
       {
         uid: UID, searches: 42, opens: 0, firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "ios", comment: null,
@@ -205,10 +215,16 @@ describe("getTopUsers", () => {
     ])
   })
 
+  it("keeps a numeric-looking comment a string (client auto-parses numbers)", async () => {
+    redisMock.zrange.mockResolvedValue([UID, 1])
+    redisMock.eval.mockResolvedValue([flat({ platform: "web", comment: 123 })])
+    const users = await getTopUsers(20)
+    expect(users[0].comment).toBe("123")
+  })
+
   it("defaults streak fields to 0 for hashes predating the streak feature", async () => {
     redisMock.zrange.mockResolvedValue([UID, 42])
-    redisMock.hgetall.mockResolvedValue({ firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "ios" })
-
+    redisMock.eval.mockResolvedValue([flat({ firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "ios" })])
     const users = await getTopUsers(20)
     expect(users[0].curStreak).toBe(0)
     expect(users[0].bestStreak).toBe(0)
@@ -217,10 +233,10 @@ describe("getTopUsers", () => {
   it("prunes zset members whose hash has expired", async () => {
     const expiredUid = "99999999-9999-4999-8999-999999999999"
     redisMock.zrange.mockResolvedValue([expiredUid, 100, UID, 42])
-    redisMock.hgetall
-      .mockResolvedValueOnce(null)                                     // expired user
-      .mockResolvedValueOnce({ firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "web" })
-
+    redisMock.eval.mockResolvedValue([
+      [],                                                              // expired user
+      flat({ firstSeen: "2026-06-01", lastSeen: "2026-07-02", platform: "web" }),
+    ])
     const users = await getTopUsers(20)
     expect(users).toHaveLength(1)
     expect(users[0].uid).toBe(UID)
@@ -230,38 +246,38 @@ describe("getTopUsers", () => {
   it("returns [] when the zset is empty", async () => {
     redisMock.zrange.mockResolvedValue([])
     expect(await getTopUsers(20)).toEqual([])
+    expect(redisMock.eval).not.toHaveBeenCalled()
   })
 })
 
 describe("getUserTotals", () => {
-  const UID2 = "22222222-2222-4222-8222-222222222222"
+  const KEYS = ["users:by_searches", "users:active:ios", "users:active:android", "users:active:web", "users:active:unknown"]
 
-  it("counts all user hashes, split by platform and search membership", async () => {
-    redisMock.scan.mockResolvedValue([0, [`user:${UID}`, `user:${UID2}`]])
-    redisMock.zrange.mockResolvedValue([UID])                 // only UID ever searched
-    execMock.mockResolvedValue(["android", "ios"])            // pipelined hget platform
-
+  it("counts users per platform and search membership in one EVAL", async () => {
+    // [count, searched] per platform, in ios/android/web/unknown order
+    redisMock.eval.mockResolvedValue([1, 1, 1, 0, 0, 0, 0, 0])
     const totals = await getUserTotals()
-    expect(redisMock.zrange).toHaveBeenCalledWith("users:by_searches", 0, -1)
-    expect(totals).toEqual({
-      total: 2,
-      neverSearched: 1,                                       // UID2 has a hash but no zset entry
-      byPlatform: { android: 1, ios: 1 },
-    })
+    expect(redisMock.eval).toHaveBeenCalledTimes(1)
+    expect(redisMock.eval.mock.calls[0][1]).toEqual(KEYS)
+    expect(totals).toEqual({ total: 2, neverSearched: 1, byPlatform: { ios: 1, android: 1 } })
   })
 
-  it("buckets hashes without a platform field as unknown", async () => {
-    redisMock.scan.mockResolvedValue([0, [`user:${UID}`]])
-    redisMock.zrange.mockResolvedValue([])
-    execMock.mockResolvedValue([null])
-
-    const totals = await getUserTotals()
-    expect(totals.byPlatform).toEqual({ unknown: 1 })
-    expect(totals.neverSearched).toBe(1)
+  it("prunes by a cutoff of now minus the hash TTL", async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date("2026-12-01T00:00:00Z"))
+    redisMock.eval.mockResolvedValue([0, 0, 0, 0, 0, 0, 0, 0])
+    await getUserTotals()
+    const cutoff = Number(redisMock.eval.mock.calls[0][2][0])
+    expect(cutoff).toBe(Date.parse("2026-12-01T00:00:00Z") - 180 * 24 * 60 * 60 * 1000)
   })
 
-  it("returns zeros when no user hashes exist", async () => {
-    redisMock.scan.mockResolvedValue([0, []])
+  it("reports backfilled legacy users as unknown", async () => {
+    redisMock.eval.mockResolvedValue([0, 0, 0, 0, 0, 0, 2, 1])
+    expect(await getUserTotals()).toEqual({ total: 2, neverSearched: 1, byPlatform: { unknown: 2 } })
+  })
+
+  it("returns zeros when no users exist", async () => {
+    redisMock.eval.mockResolvedValue([0, 0, 0, 0, 0, 0, 0, 0])
     expect(await getUserTotals()).toEqual({ total: 0, neverSearched: 0, byPlatform: {} })
   })
 })
@@ -307,14 +323,19 @@ describe("resetUserStats", () => {
   it("deletes the ranking zset and every user hash", async () => {
     redisMock.scan.mockResolvedValue([0, [`user:${UID}`, "user:other"]])
     const deleted = await resetUserStats()
-    expect(deleted).toBe(3) // zset + 2 hashes
-    expect(redisMock.del).toHaveBeenCalledWith("users:by_searches", `user:${UID}`, "user:other")
+    expect(deleted).toBe(7) // ranking zset + 4 activity zsets + 2 hashes
+    expect(redisMock.del).toHaveBeenCalledWith(
+      "users:by_searches", "users:active:ios", "users:active:android", "users:active:web", "users:active:unknown",
+      `user:${UID}`, "user:other",
+    )
   })
 
-  it("deletes only the zset key when no user hashes exist", async () => {
+  it("deletes only the zset keys when no user hashes exist", async () => {
     redisMock.scan.mockResolvedValue([0, []])
     const deleted = await resetUserStats()
-    expect(deleted).toBe(1)
-    expect(redisMock.del).toHaveBeenCalledWith("users:by_searches")
+    expect(deleted).toBe(5)
+    expect(redisMock.del).toHaveBeenCalledWith(
+      "users:by_searches", "users:active:ios", "users:active:android", "users:active:web", "users:active:unknown",
+    )
   })
 })

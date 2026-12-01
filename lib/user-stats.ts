@@ -9,12 +9,23 @@ import { getRedis, scanKeys } from "./stats"
 //   users:by_searches   ZSET   score = total searches, member = uid
 //   user:<uid>          HASH   firstSeen / lastSeen (YYYY-MM-DD), platform
 //
+//   users:active:<platform> ZSET score = last activity (ms), member = uid
+//
 // The per-user hash expires 180 days after the last search. The sorted set is
 // cumulative and cannot carry per-member TTLs, so getTopUsers() lazily prunes
 // members whose hash has expired — the set stays bounded without a cron.
+//
+// users:active:<platform> exists only so getUserTotals() can count the
+// population without touching every hash (one HGET per user cost ~9k Redis
+// commands per /api/stats call). Every write that re-arms a hash's TTL also
+// stamps its member here, so "score older than TTL" == "hash has expired" and
+// the read path prunes by score. A uid is per install, so it never changes
+// platform; "unknown" only holds backfilled legacy hashes without a platform.
 
 const TTL_SECONDS = 180 * 24 * 60 * 60
 const ZSET_KEY    = "users:by_searches"
+const ACTIVE_KEY  = (platform: string) => `users:active:${platform}`
+const ACTIVE_PLATFORMS = ["ios", "android", "web", "unknown"] as const
 
 // Strict validation — these values are attacker-controlled request input and
 // end up in the HTML dashboard; anything not matching is dropped silently.
@@ -69,6 +80,7 @@ async function trackUserSearchInternal(uid: string, platform: string): Promise<v
     .hsetnx(userKey, "firstSeen", day)
     .hset(userKey, { lastSeen: day, platform, curStreak, bestStreak })
     .expire(userKey, TTL_SECONDS)
+    .zadd(ACTIVE_KEY(platform), { score: Date.now(), member: uid })
     .exec()
 }
 
@@ -92,6 +104,7 @@ async function trackUserOpenInternal(uid: string, platform: string): Promise<voi
     .hincrby(userKey, "opens", 1)
     .hset(userKey, { lastOpen: day, platform })
     .expire(userKey, TTL_SECONDS)
+    .zadd(ACTIVE_KEY(platform), { score: Date.now(), member: uid })
     .exec()
 }
 
@@ -114,7 +127,7 @@ export async function trackUserOpen(uid: unknown, platform: unknown): Promise<vo
 export async function resetUserStats(): Promise<number> {
   const redis = getRedis()
   if (!redis) return 0
-  const keys = [ZSET_KEY, ...await scanKeys(redis, "user:*")]
+  const keys = [ZSET_KEY, ...ACTIVE_PLATFORMS.map(ACTIVE_KEY), ...await scanKeys(redis, "user:*")]
   for (let i = 0; i < keys.length; i += 100)
     await redis.del(...keys.slice(i, i + 100))
   return keys.length
@@ -161,6 +174,22 @@ export interface TopUser {
   bestStreak: number
 }
 
+const HGETALL_MANY_SCRIPT = `
+local out = {}
+for i, k in ipairs(KEYS) do out[i] = redis.call('HGETALL', k) end
+return out
+`
+
+// HGETALL's flat [field, value, …] reply → record. The Upstash client
+// auto-parses numeric-looking strings, so values are re-stringified: a
+// comment of "123" must stay a string.
+function pairsToRecord(pairs: unknown[] | undefined): Record<string, string> | null {
+  if (!Array.isArray(pairs) || pairs.length === 0) return null
+  const out: Record<string, string> = {}
+  for (let i = 0; i + 1 < pairs.length; i += 2) out[String(pairs[i])] = String(pairs[i + 1])
+  return out
+}
+
 export async function getTopUsers(limit = 20): Promise<TopUser[]> {
   const redis = getRedis()
   if (!redis) return []
@@ -177,9 +206,11 @@ export async function getTopUsers(limit = 20): Promise<TopUser[]> {
   }
   if (candidates.length === 0) return []
 
-  const hashes = await Promise.all(
-    candidates.map((c) => redis.hgetall<Record<string, string>>(`user:${c.uid}`)),
+  // One EVAL instead of one HGETALL per candidate (Upstash bills per command).
+  const flat = await redis.eval<string[], unknown[][]>(
+    HGETALL_MANY_SCRIPT, candidates.map((c) => `user:${c.uid}`), [],
   )
+  const hashes = candidates.map((_, i) => pairsToRecord(flat?.[i]))
 
   const users: TopUser[] = []
   const expired: string[] = []
@@ -216,32 +247,38 @@ export interface UserTotals {
 
 // Full-population aggregate for the dashboard header — unlike getTopUsers this
 // counts EVERY known user (open-only users included), not just the top-N of the
-// searches ranking. Population = existing user:<uid> hashes; Redis TTL is the
-// authority on who still counts (zset members can outlive their hash, so the
-// zset is only consulted for search membership, never counted itself).
+// searches ranking. Population = users:active:<platform> members younger than
+// the hash TTL (see the layout note at the top), pruned and counted in ONE
+// EVAL. "Searched" = also a member of the cumulative searches ranking.
+const USER_TOTALS_SCRIPT = `
+local cutoff = ARGV[1]
+local out = {}
+for i = 2, #KEYS do
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', '(' .. cutoff)
+  out[#out + 1] = redis.call('ZCARD', KEYS[i])
+  out[#out + 1] = redis.call('ZINTERCARD', 2, KEYS[i], KEYS[1])
+end
+return out
+`
+
 export async function getUserTotals(): Promise<UserTotals> {
   const redis = getRedis()
   if (!redis) return { total: 0, neverSearched: 0, byPlatform: {} }
 
-  const keys = await scanKeys(redis, "user:*")
-  if (keys.length === 0) return { total: 0, neverSearched: 0, byPlatform: {} }
-
-  const searched = new Set(await redis.zrange<string[]>(ZSET_KEY, 0, -1))
-
-  const platforms: (string | null)[] = []
-  for (let i = 0; i < keys.length; i += 100) {
-    const chunk = keys.slice(i, i + 100)
-    const p = redis.pipeline()
-    chunk.forEach((k) => p.hget(k, "platform"))
-    platforms.push(...await p.exec<(string | null)[]>())
-  }
+  const cutoff = Date.now() - TTL_SECONDS * 1000
+  const res = await redis.eval<string[], number[]>(
+    USER_TOTALS_SCRIPT, [ZSET_KEY, ...ACTIVE_PLATFORMS.map(ACTIVE_KEY)], [String(cutoff)],
+  )
 
   const byPlatform: Record<string, number> = {}
-  let neverSearched = 0
-  keys.forEach((k, i) => {
-    const pf = platforms[i] ?? "unknown"
-    byPlatform[pf] = (byPlatform[pf] ?? 0) + 1
-    if (!searched.has(k.slice("user:".length))) neverSearched++
+  let total = 0
+  let searched = 0
+  ACTIVE_PLATFORMS.forEach((pf, i) => {
+    const count = Number(res?.[i * 2]) || 0
+    searched += Number(res?.[i * 2 + 1]) || 0
+    if (count === 0) return
+    byPlatform[pf] = count
+    total += count
   })
-  return { total: keys.length, neverSearched, byPlatform }
+  return { total, neverSearched: total - searched, byPlatform }
 }
