@@ -7,7 +7,7 @@
 process.env.OVERPASS_ENDPOINTS =
   "https://overpass.private.test/api/interpreter,https://overpass-api.de/api/interpreter"
 
-import "@testing-library/jest-dom"
+import "@testing-library/jest-dom/vitest"
 
 // Accessibility (WCAG) testing — register the axe matcher so a11y test files can
 // call `expect(await axe(container)).toHaveNoViolations()`. jsdom has no layout
