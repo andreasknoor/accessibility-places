@@ -24,6 +24,7 @@ import { buildVenuePopupHtml, buildParkingPopupHtml, buildToiletPopupHtml } from
 import { amenitySpotKey } from "@/lib/search-ui"
 import type { MapViewProps } from "@/lib/map/types"
 import type { Place, AmenityFeature, AmenityTier } from "@/lib/types"
+import type { Point } from "geojson"
 
 // MapLibre + OpenFreeMap implementation (issue #48 migration). Sole map
 // engine since the v12.0 cutover (Phase 4) — see MapView.tsx's header
@@ -642,7 +643,7 @@ export default function MapViewGL({
         if (clusterId === undefined) return
         currentPopupRef.current?.remove()
         src.getClusterExpansionZoom(clusterId).then((zoom: number) => {
-          const coords = (feats[0].geometry as GeoJSON.Point).coordinates as [number, number]
+          const coords = (feats[0].geometry as Point).coordinates as [number, number]
           lastProgrammaticMoveRef.current = Date.now()
           map.easeTo({ center: coords, zoom })
         }).catch(() => {})
